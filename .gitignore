@@ -6,3 +6,4 @@ instance/
 *.db
 *.db-shm
 *.db-wal
+.vscode/settings.json
