@@ -10,6 +10,8 @@ Requires Python 3.11 or newer. No third-party packages, Docker, or PostgreSQL ar
 python -m unittest discover -s tests -v
 ```
 
+The test suite compares the optimizer with an independent brute-force solver over 100 fixed-seed small cart/rule cases. It also checks promotion- and cart-order stability, split-versus-merged quantities, money invariants, unit exclusivity, and that exact selection is never worse than greedy.
+
 Example:
 
 ```python

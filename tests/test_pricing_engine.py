@@ -1,5 +1,8 @@
+import random
 import unittest
+from functools import lru_cache
 from itertools import combinations
+from typing import Iterable
 from unittest.mock import patch
 
 from pricing_engine import (
@@ -12,6 +15,75 @@ from pricing_engine import (
     price_cart,
     price_cart_greedy,
 )
+
+
+def _oracle_rule_matches(promotion: Promotion, item: CartItem) -> bool:
+    if isinstance(promotion.discount, BuyXGetYFree):
+        rule = promotion.discount
+        if rule.sku is not None:
+            return rule.sku == item.sku
+        return rule.category == item.category
+    if promotion.sku is not None:
+        return promotion.sku == item.sku
+    return promotion.category == item.category
+
+
+def _brute_force_best_discount(
+    items: Iterable[CartItem], promotions: Iterable[Promotion]
+) -> int:
+    cart = tuple(items)
+    rules = tuple(promotions)
+    units = tuple(item for item in cart for _ in range(item.quantity))
+
+    @lru_cache(maxsize=None)
+    def solve(available_mask: int) -> int:
+        if available_mask == 0:
+            return 0
+
+        first_unit_bit = available_mask & -available_mask
+        first_unit = first_unit_bit.bit_length() - 1
+        item = units[first_unit]
+        best = solve(available_mask ^ first_unit_bit)
+
+        for promotion in rules:
+            if isinstance(promotion.discount, BuyXGetYFree):
+                rule = promotion.discount
+                if not _oracle_rule_matches(promotion, item):
+                    continue
+                eligible_others = tuple(
+                    index
+                    for index, other in enumerate(units)
+                    if index != first_unit
+                    and available_mask & (1 << index)
+                    and _oracle_rule_matches(promotion, other)
+                )
+                group_size = rule.buy_quantity + rule.free_quantity
+                for other_units in combinations(eligible_others, group_size - 1):
+                    group = (first_unit, *other_units)
+                    free_units = sorted(
+                        group,
+                        key=lambda index: (units[index].unit_price_cents, index),
+                    )[: rule.free_quantity]
+                    saving = sum(units[index].unit_price_cents for index in free_units)
+                    group_mask = sum(1 << index for index in group)
+                    best = max(
+                        best,
+                        saving + solve(available_mask ^ group_mask),
+                    )
+                continue
+
+            if not _oracle_rule_matches(promotion, item):
+                continue
+            if isinstance(promotion.discount, PercentageOff):
+                saving = (
+                    item.unit_price_cents * promotion.discount.basis_points // 10_000
+                )
+            else:
+                saving = min(promotion.discount.amount_cents, item.unit_price_cents)
+            best = max(best, saving + solve(available_mask ^ first_unit_bit))
+        return best
+
+    return solve((1 << len(units)) - 1)
 
 
 class PriceCartTests(unittest.TestCase):
@@ -69,6 +141,59 @@ class PriceCartTests(unittest.TestCase):
         self.assertEqual(
             quote.lines[0].applied_promotion_id,
             reversed_quote.lines[0].applied_promotion_id,
+        )
+
+    def test_cart_line_order_does_not_change_best_price(self) -> None:
+        items = [
+            CartItem("shirt-1", "eligible", 2_300),
+            CartItem("shirt-2", "eligible", 1_700),
+            CartItem("cap", "eligible", 1_000),
+        ]
+        promotions = [
+            Promotion("shirt-1-sale", PercentageOff(5_000), sku="shirt-1"),
+            Promotion("shirts-fixed", FixedAmountOff(300), category="eligible"),
+            Promotion("buy-two-free-one", BuyXGetYFree(2, 1, category="eligible")),
+        ]
+
+        quote = price_cart(items, promotions)
+        reordered_quote = price_cart(list(reversed(items)), promotions)
+
+        self.assertEqual(
+            (quote.subtotal_cents, quote.discount_cents, quote.total_cents),
+            (
+                reordered_quote.subtotal_cents,
+                reordered_quote.discount_cents,
+                reordered_quote.total_cents,
+            ),
+        )
+        self.assertEqual(
+            {
+                line.sku: (line.discount_cents, line.applied_promotions)
+                for line in quote.lines
+            },
+            {
+                line.sku: (line.discount_cents, line.applied_promotions)
+                for line in reordered_quote.lines
+            },
+        )
+
+    def test_splitting_a_quantity_preserves_item_only_price(self) -> None:
+        promotions = [
+            Promotion("shirt-percent", PercentageOff(2_500), category="shirts"),
+            Promotion("shirt-fixed", FixedAmountOff(400), sku="shirt"),
+        ]
+        merged_quote = price_cart(
+            [CartItem("shirt", "shirts", 1_500, quantity=3)],
+            promotions,
+        )
+        split_quote = price_cart(
+            [CartItem("shirt", "shirts", 1_500) for _ in range(3)],
+            promotions,
+        )
+
+        self.assertEqual(
+            (merged_quote.subtotal_cents, merged_quote.discount_cents, merged_quote.total_cents),
+            (split_quote.subtotal_cents, split_quote.discount_cents, split_quote.total_cents),
         )
 
     def test_fixed_discount_is_capped_at_line_price(self) -> None:
@@ -238,6 +363,135 @@ class PriceCartTests(unittest.TestCase):
         with patch("pricing_engine.MAX_SEARCH_STATES", 1):
             with self.assertRaisesRegex(PricingComplexityError, "states"):
                 price_cart(items, promotions)
+
+    def test_seeded_small_carts_match_brute_force_and_preserve_invariants(self) -> None:
+        rng = random.Random(20261205)
+        percentages = (0, 100, 1_000, 2_500, 5_000, 10_000)
+        fixed_amounts = (1, 50, 200, 800, 2_000)
+
+        for case_number in range(100):
+            items = [
+                CartItem(
+                    "sku-0",
+                    "eligible",
+                    rng.randint(1, 1_500),
+                    quantity=rng.randint(1, 2),
+                ),
+                CartItem(
+                    "sku-1",
+                    "eligible",
+                    rng.randint(1, 1_500),
+                    quantity=rng.randint(1, 2),
+                ),
+                CartItem("sku-2", "other", rng.randint(1, 1_500)),
+            ]
+            for extra_item in range(rng.randint(0, 2)):
+                items.append(
+                    CartItem(
+                        f"sku-{extra_item + 3}",
+                        rng.choice(("eligible", "other")),
+                        rng.randint(1, 1_500),
+                        quantity=rng.randint(1, 2),
+                    )
+                )
+            promotions = [
+                Promotion(
+                    f"percent-{case_number}",
+                    PercentageOff(rng.choice(percentages)),
+                    sku="sku-0",
+                    priority=rng.randint(-2, 2),
+                ),
+                Promotion(
+                    f"fixed-{case_number}",
+                    FixedAmountOff(rng.choice(fixed_amounts)),
+                    category="eligible",
+                    priority=rng.randint(-2, 2),
+                ),
+                Promotion(
+                    f"bxgy-{case_number}",
+                    BuyXGetYFree(
+                        rng.choice((1, 2)),
+                        1,
+                        category="eligible",
+                    ),
+                    priority=rng.randint(-2, 2),
+                ),
+            ]
+            for extra_number in range(rng.randint(0, 3)):
+                promotion_id = f"extra-{case_number}-{extra_number}"
+                kind = rng.choice(("percent", "fixed", "bxgy"))
+                if kind == "bxgy":
+                    promotions.append(
+                        Promotion(
+                            promotion_id,
+                            BuyXGetYFree(
+                                1,
+                                1,
+                                sku=rng.choice(("sku-0", "sku-1")),
+                            ),
+                            priority=rng.randint(-2, 2),
+                        )
+                    )
+                    continue
+                discount = (
+                    PercentageOff(rng.choice(percentages))
+                    if kind == "percent"
+                    else FixedAmountOff(rng.choice(fixed_amounts))
+                )
+                if rng.choice((True, False)):
+                    promotions.append(
+                        Promotion(
+                            promotion_id,
+                            discount,
+                            sku=rng.choice(tuple(item.sku for item in items)),
+                            priority=rng.randint(-2, 2),
+                        )
+                    )
+                else:
+                    promotions.append(
+                        Promotion(
+                            promotion_id,
+                            discount,
+                            category=rng.choice(("eligible", "other")),
+                            priority=rng.randint(-2, 2),
+                        )
+                    )
+
+            with self.subTest(case=case_number):
+                quote = price_cart(items, promotions)
+                greedy_quote = price_cart_greedy(items, promotions)
+                expected_discount = _brute_force_best_discount(items, promotions)
+
+                self.assertEqual(quote.discount_cents, expected_discount)
+                self.assertGreaterEqual(quote.discount_cents, greedy_quote.discount_cents)
+                self.assertEqual(
+                    quote.subtotal_cents,
+                    quote.discount_cents + quote.total_cents,
+                )
+                self.assertGreaterEqual(quote.discount_cents, 0)
+                self.assertLessEqual(quote.discount_cents, quote.subtotal_cents)
+                self.assertGreaterEqual(quote.total_cents, 0)
+                self.assertEqual(
+                    quote.subtotal_cents,
+                    sum(item.unit_price_cents * item.quantity for item in items),
+                )
+                self.assertEqual(
+                    quote.discount_cents,
+                    sum(line.discount_cents for line in quote.lines),
+                )
+                self.assertEqual(
+                    quote.discount_cents,
+                    sum(selection.savings_cents for selection in quote.selected_promotions),
+                )
+                for item, line in zip(items, quote.lines):
+                    consumed_quantity = sum(
+                        allocation.quantity for allocation in line.applied_promotions
+                    )
+                    self.assertLessEqual(consumed_quantity, item.quantity)
+
+                shuffled_promotions = promotions.copy()
+                rng.shuffle(shuffled_promotions)
+                self.assertEqual(quote, price_cart(items, shuffled_promotions))
 
 
 if __name__ == "__main__":
