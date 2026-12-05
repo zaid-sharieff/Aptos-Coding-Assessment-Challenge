@@ -2,8 +2,11 @@ import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
 
 from aptos_pricing.app import create_app
+from aptos_pricing.database import connect
 
 
 class PricingApiTests(unittest.TestCase):
@@ -26,6 +29,34 @@ class PricingApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.get_json(), {"status": "ok"})
+
+    def test_production_app_reuses_a_database_connection_per_thread(self) -> None:
+        production_app = create_app(
+            {"DATABASE_PATH": str(Path(self.temporary_directory.name) / "production.db")}
+        )
+        connection_cache = production_app.extensions["database_connection_cache"]
+        try:
+            with patch("aptos_pricing.database.connect", wraps=connect) as connect_spy:
+                with production_app.test_client() as client:
+                    self.assertEqual(client.get("/health").status_code, 200)
+                    self.assertEqual(client.get("/health").status_code, 200)
+                main_thread_connection = connection_cache.get()
+                self.assertIs(main_thread_connection, connection_cache.get())
+                self.assertEqual(connect_spy.call_count, 1)
+
+            barrier = Barrier(2)
+
+            def get_connection_id() -> int:
+                connection = connection_cache.get()
+                barrier.wait(timeout=5)
+                return id(connection)
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(get_connection_id) for _ in range(2)]
+                connection_ids = [future.result() for future in futures]
+            self.assertEqual(len(set(connection_ids)), 2)
+        finally:
+            connection_cache.close_all()
 
     def test_publish_quote_retrieve_and_replay_use_pinned_rule_version(self) -> None:
         published = self.client.post(

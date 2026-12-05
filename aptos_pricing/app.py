@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import sqlite3
@@ -13,7 +14,7 @@ from typing import Any
 from flask import Flask, current_app, g, jsonify, request
 from werkzeug.exceptions import BadRequest, UnsupportedMediaType
 
-from .database import connect, initialize_database
+from .database import SQLiteConnectionCache, connect, initialize_database
 from .pricing_engine import CartItem, PricingComplexityError
 from .promotion_rules import PromotionDefinition, parse_promotion_definition
 from .pricing_service import PricingResult, price_order
@@ -30,20 +31,28 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     if app.config["DATABASE_PATH"] == ":memory:":
         raise ValueError("A file-backed SQLite database is required for request isolation")
     initialize_database(app.config["DATABASE_PATH"])
+    connection_cache = SQLiteConnectionCache(app.config["DATABASE_PATH"])
+    app.extensions["database_connection_cache"] = connection_cache
+    if not app.testing:
+        atexit.register(connection_cache.close_all)
     app.extensions["promotion_definition_cache"] = {}
     app.extensions["promotion_definition_cache_lock"] = Lock()
 
     @app.before_request
     def open_database() -> None:
-        g.database = connect(current_app.config["DATABASE_PATH"])
+        if current_app.testing:
+            g.database = connect(current_app.config["DATABASE_PATH"])
+        else:
+            g.database = current_app.extensions["database_connection_cache"].get()
 
     @app.teardown_appcontext
-    def close_database(error: BaseException | None) -> None:
+    def close_database(_error: BaseException | None) -> None:
         database = g.pop("database", None)
         if database is not None:
-            if error is not None:
+            if _error is not None or database.in_transaction:
                 database.rollback()
-            database.close()
+            if current_app.testing:
+                database.close()
 
     @app.errorhandler(BadRequest)
     def handle_bad_request(error: BadRequest) -> tuple[Any, int]:

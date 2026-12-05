@@ -1,60 +1,44 @@
 # Design: Promotion and Pricing Engine
 
-> Candidate review required: this document records the current implementation and trade-offs. Personalize the reasoning and ensure it reflects your own understanding before submission.
+> Review and personalize this design rationale before submission.
 
-## Architecture
+## Components and data model
 
 ```text
-JSON client
-    |
-    v
-Flask routes, validation, and error mapping
-    |
-    v
-Pricing service ------ Promotion optimizer
-    |                         |
-    +-----------+-------------+
-                v
-SQLite: immutable rule versions, quotes,
-customer visits, redemptions, and returns
+HTTP client -> Flask API/validation -> pricing service -> bounded exact selector
+                     |                     |                  |
+                     +-- per-thread SQLite connections -------+
+                                           |
+                  rule_versions/current_rule_version
+                  quotes, visits, redemptions,
+                  redemption_requests, returned_units, return_requests
 ```
 
-The HTTP layer validates JSON and converts it to domain values. The pricing service evaluates customer eligibility, compares order-level alternatives with item-level results, and creates a decision trace. The pure pricing engine selects item, BXGY, and bundle applications. SQLite stores the full request/response and eligibility snapshot needed for replay and returns.
+`aptos_pricing` separates HTTP handling, persistence, rule parsing, orchestration, and the pure pricing engine. `scripts` contains the load harness and combined Docker checks; `tests` covers domain and API invariants. A quote stores its cart, response, customer eligibility snapshot, and immutable rule-version ID. Redemptions and returns use separate idempotency records and uniqueness constraints. Returned-unit rows store the exact refund amount from the saved quote.
 
-## Pricing model
+Money is integer cents and rates are basis points. The engine represents physical units as bits and selects a maximum-saving set of non-overlapping applications. It compares normal discounts, buy-X-get-Y-free, bundles, exclusivity, and order thresholds; stable tie-breaks keep results deterministic. Greedy selection remains only as a test comparison: it is fast but can miss the global best price. Search limits return 422 instead of silently degrading to greedy.
 
-Money uses integer cents; percentages use basis points. Each physical cart unit is represented by a bit in a candidate-application mask. The exact selector chooses a maximum-saving set of disjoint masks. BXGY consumes all buy and free units; bundles consume the required quantity and discount the bundle's aggregate price difference. A unit cannot be reused.
+## Consistency and failure handling
 
-An exclusive group records which promotion ID was selected for that group. Multiple uses of that same ID are allowed; a different ID in the group is rejected. The exact search considers both unit availability and those group choices. Equal-saving solutions use priority, promotion ID, and unit positions as deterministic tie-breaks.
+Rule publication inserts an immutable version and updates the current-version pointer in one `BEGIN IMMEDIATE` transaction. Quotes pin that version and their eligibility snapshot, so replay is stable after later publications. Redemption rechecks visit and rolling 30-day limits inside its write transaction. Unique keys make repeated requests idempotent; competing claims cannot both win. Partial returns require a redeemed quote and cannot refund one unit twice.
 
-Order-threshold rules test the original merchandise subtotal and are applied after the selected item/bundle discounts. At most one order-level rule is applied. If an order rule shares an exclusive group with item rules, the service reprices the cart with the conflicting group removed and compares the resulting total. This preserves the best valid combination under the implemented stacking rules.
+SQLite WAL permits concurrent readers but still serializes writes. Each production thread reuses its own SQLite connection; teardown rolls back any unfinished transaction, and connections close at process exit. Tests retain per-request connections to keep test databases isolated. WAL `synchronous=NORMAL` preserves consistency but a sudden OS/power failure can lose the latest committed writes. This is a single-host design, not multi-replica coordination.
 
-Bundle-level discounts are allocated proportionally to unit prices. Order-level discounts are allocated proportionally to each unit's remaining price after item discounts. Integer division is followed by largest-remainder cent allocation with stable SKU and quote-position tie-breaks. The API stores per-unit final totals so a return refunds the saved price for the exact returned unit, not a recalculation under later rules.
+| Failure | Handling |
+|---|---|
+| Invalid JSON, rules, or cart | Structured 4xx response; no rule version is published |
+| Exact-search work limit exceeded | Structured 422; no partial or greedy quote |
+| Duplicate/conflicting redemption or return | Transaction/unique constraint; conflict response or idempotent replay |
+| SQLite unavailable or busy | 5-second busy timeout, then explicit 503 |
+| Stale customer eligibility | Rechecked transactionally at redemption |
+| Sudden host failure under NORMAL | SQLite remains consistent; newest commits may be lost |
 
-Exact promotion selection is combinatorial. The engine has explicit bounds on expanded cart units, candidate applications, generated groups, and search states. Crossing a bound returns a structured 422 error; the service never hides it by switching to a greedy or partial result.
+## Performance experiments and limitations
 
-## Customer and rule consistency
+The assessment workload is a 30-line cart with 500 active rules, targeting 200 RPS and p95 below 50 ms. Increasing Gunicorn workers alone did not solve it: earlier 4–16-worker runs ranged about 87–138 RPS, and 16 workers produced failures. Switching WAL to `synchronous=NORMAL` improved the best observed throughput, but repeated container runs varied and did not reliably meet both thresholds.
 
-Each publish operation inserts an immutable JSON rule version and moves the current-version pointer in one `BEGIN IMMEDIATE` transaction. Quotes save the selected version, original cart, response, and the customer-eligibility snapshot. Replay recalculates from those saved facts and verifies that the response is identical.
+A 50-quote cProfile identified repeated SQLite connection setup/close as avoidable overhead: `Connection.close()` accounted for 0.248 seconds of a 1.03-second profile. After adding per-thread reuse, the same-sized profile took 0.524 seconds and no per-request connection closes remained. This improved the measured local quote path without changing pricing results. Three subsequent container runs measured 199.5 RPS / 30.68 ms p95, 169.8 / 34.63 ms, and 199.5 / 46.47 ms, with no failed requests. Latency passed, throughput did not consistently reach 200 RPS. The host and load generator share the laptop's 6-core/12-thread CPU, so contention may contribute; this has not been isolated from SQLite's serialized writes. The RTX 3050 is not used by this Python/SQLite workload.
 
-Only successful redemptions count as visits. The quote checks whether the next redemption would be the specified visit in the current UTC calendar month. Redemption rechecks the count inside its write transaction, so two quotes cannot both claim the same nth visit. The rolling 30-day limit is likewise checked when quoting and rechecked at redemption. Idempotency keys and unique constraints protect repeated or concurrent claims.
+## Deliberately left out
 
-Returns require a redeemed quote and explicit line/unit indexes. Returned units and idempotent return requests are written transactionally; a unit cannot be returned twice. This models refund allocation, not payment settlement.
-
-## SQLite and deployment
-
-SQLite is appropriate for the local assessment deployment without PostgreSQL. WAL mode allows readers alongside a writer, while writes remain serialized. `synchronous=NORMAL` improves write throughput while preserving transaction consistency, but a sudden power or operating-system failure may lose the latest committed writes. All workers on one host must share the same database file and volume. This design does not provide multi-host coordination; each replica must not have an independent SQLite file. The Compose service uses a persistent named volume, and the API's rule/quote logic remains independent of Docker. Gunicorn starts one worker per CPU in the container's affinity mask.
-
-## Testing and measured limitations
-
-The standard-library `unittest` suite checks the optimizer, bundle allocation, API contracts, rule-version replay, exact cents, visit and redemption behavior, idempotency, concurrent claims, and partial returns. `scripts/assessment_harness.py` exercises a 30-line cart and 500 active rules, either in-process or against a running HTTP service.
-
-The in-process measurement on the current Windows development environment is 101.2 requests per second with p95 476.49 ms. Recent container runs used WAL `synchronous=NORMAL` and 12 CPU-affinity-sized Gunicorn workers. Results varied: with 32 load-generator clients, throughput ranged from 147.4–196.6 requests per second and p95 from 36.37–91.02 ms; with 12 and 24 clients, results were 198.6 RPS / 56.09 ms and 198.1 RPS / 49.92 ms, respectively. There were no failed requests, but the 200 RPS / p95-under-50-ms target is not consistently met.
-
-## Explicit semantic choices
-
-- The order threshold uses the cart subtotal before all discounts.
-- Only one order-level promotion is applied to an order; item promotions can stack unless an exclusivity group prevents it.
-- The nth visit is the exact next successful redemption number in the current UTC calendar month.
-- The 30-day limit is a rolling UTC interval and is enforced at redemption, not merely at quote time.
-- Returns use saved per-unit net prices; no promotion is recalculated when units are returned.
+Payment settlement, authentication/rate limiting, distributed database coordination, and a frontend are outside this assessment implementation. Performance compliance is not claimed. With another week, I would benchmark from a separate load-generator host, profile the optimized Docker service under repeatable CPU limits, then decide whether SQLite remains adequate or a server database is justified.

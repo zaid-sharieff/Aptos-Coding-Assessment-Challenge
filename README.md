@@ -43,7 +43,7 @@ python -m scripts.assessment_harness --url http://127.0.0.1:8000 --allow-persist
 
 The HTTP mode publishes a 500-rule benchmark version and creates quotes. Use it only against a disposable database; the explicit flag prevents accidental mutation of a working database.
 
-The local in-process run measured 101.2 requests/second with a 476.49 ms p95. Recent container runs used WAL `synchronous=NORMAL` and 12 CPU-affinity-sized Gunicorn workers. Results varied: with 32 load-generator clients, throughput ranged from 147.4–196.6 requests/second and p95 from 36.37–91.02 ms; with 12 and 24 clients, results were 198.6 RPS / 56.09 ms and 198.1 RPS / 49.92 ms, respectively. There were no failed requests, but **the 200 RPS / p95-under-50-ms target is not consistently met.**
+Production requests reuse a SQLite connection per thread to avoid per-request connection setup and close overhead. In a 50-quote local profile, total profiled time fell from 1.03 seconds to 0.524 seconds after this change. Three subsequent container runs achieved 199.5 RPS / 30.68 ms p95, 169.8 / 34.63 ms, and 199.5 / 46.47 ms, with no failed requests. **Latency passed, but throughput did not reach 200 RPS, so overall performance compliance is not claimed.**
 
 ## API
 
@@ -110,6 +110,12 @@ docker compose up --build
 ```
 
 The Compose setup does not require a separate database container. On Windows without Docker, run Waitress locally and use the same API and automated tests.
+
+## Known limits and next steps
+
+- SQLite is single-host; writes are serialized. `synchronous=NORMAL` can lose the latest committed writes after sudden power or OS failure.
+- Exact search has explicit complexity limits; exceeding them returns 422 rather than a partial or greedy result.
+- The 200 RPS target has not been met consistently on the development laptop. With another week, I would benchmark from a separate load-generator host, profile under repeatable CPU limits, then decide whether a server database or further pricing-path optimization is justified.
 
 ## Design note
 

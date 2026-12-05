@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
-from pathlib import Path
 from datetime import datetime, timezone
+from pathlib import Path
+from threading import Lock, get_ident
 
 
 SCHEMA = """
@@ -80,8 +81,40 @@ CREATE INDEX IF NOT EXISTS idx_redemptions_customer_promotion_time
 """
 
 
-def connect(database_path: str) -> sqlite3.Connection:
-    connection = sqlite3.connect(database_path, timeout=5.0, isolation_level=None)
+class SQLiteConnectionCache:
+    def __init__(self, database_path: str) -> None:
+        self._database_path = database_path
+        self._connections: dict[int, sqlite3.Connection] = {}
+        self._lock = Lock()
+
+    def get(self) -> sqlite3.Connection:
+        thread_id = get_ident()
+        with self._lock:
+            connection = self._connections.get(thread_id)
+            if connection is None:
+                connection = connect(self._database_path, check_same_thread=False)
+                self._connections[thread_id] = connection
+            return connection
+
+    def close_all(self) -> None:
+        with self._lock:
+            connections = tuple(self._connections.values())
+            self._connections.clear()
+        for connection in connections:
+            if connection.in_transaction:
+                connection.rollback()
+            connection.close()
+
+
+def connect(
+    database_path: str, *, check_same_thread: bool = True
+) -> sqlite3.Connection:
+    connection = sqlite3.connect(
+        database_path,
+        timeout=5.0,
+        isolation_level=None,
+        check_same_thread=check_same_thread,
+    )
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
     connection.execute("PRAGMA busy_timeout = 5000")
