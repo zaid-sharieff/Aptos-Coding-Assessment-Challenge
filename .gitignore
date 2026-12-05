@@ -2,3 +2,7 @@ __pycache__/
 *.py[cod]
 .venv/
 .pytest_cache/
+instance/
+*.db
+*.db-shm
+*.db-wal

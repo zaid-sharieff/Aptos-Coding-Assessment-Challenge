@@ -1,0 +1,13 @@
+services:
+  api:
+    build: .
+    environment:
+      APTOS_DATABASE_PATH: /data/pricing.db
+    ports:
+      - "8000:8000"
+    volumes:
+      - pricing-data:/data
+    restart: unless-stopped
+
+volumes:
+  pricing-data:

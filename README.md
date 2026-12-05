@@ -1,49 +1,116 @@
 # Aptos Promotion and Pricing Engine
 
-This branch evolves the greedy baseline into an exact, bounded selector for SKU/category discounts and BXGY offers. It is still an algorithm milestone, not the complete assessment submission.
+This project implements the Aptos P3 promotion engine as a Flask JSON API backed by SQLite. It has no frontend and does not require PostgreSQL. Rule evaluation stays in Python; SQLite stores immutable rule versions, quotes, visits, redemptions, and returns.
 
-## Run
+## Project layout
 
-Requires Python 3.11 or newer. No third-party packages, Docker, or PostgreSQL are needed for this pure-Python milestone.
+```text
+aptos_pricing/   Application package: API, persistence, rules, and pricing
+tests/           Unit and API tests
+scripts/         Assessment load test and combined Docker checks
+docs/            Architecture and design notes
+Dockerfile       Container image definition
+compose.yaml     Local API service and persistent database volume
+wsgi.py          Gunicorn application entry point
+```
+
+## Run locally on Windows
+
+Requires Python 3.11 or newer.
+
+```powershell
+python -m pip install -r requirements.txt
+waitress-serve --listen=127.0.0.1:8080 --call aptos_pricing.app:create_app
+```
+
+The API listens at `http://127.0.0.1:8080`. The default database is `instance/pricing.db`; set `APTOS_DATABASE_PATH` to choose another file. Do not use an independent database file per worker.
+
+## Tests and performance harness
 
 ```powershell
 python -m unittest discover -s tests -v
+python -m scripts.assessment_harness
+python -m scripts.container_checks
 ```
 
-The test suite compares the optimizer with an independent brute-force solver over 100 fixed-seed small cart/rule cases. It also checks promotion- and cart-order stability, split-versus-merged quantities, money invariants, unit exclusivity, and that exact selection is never worse than greedy.
+`scripts.container_checks` runs the unit suite, builds the Docker image, starts an isolated container with a temporary database, checks the API over HTTP, and runs the performance harness. Docker Desktop must be running. The temporary container is removed when checks finish; no Docker SDK or additional Python package is required.
 
-Example:
+The harness schedules the 30-line/500-rule workload at 200 requests per second and reports achieved throughput and p95 latency. It exits unsuccessfully if the target is missed. To test a separately running server, pass its base URL:
 
-```python
-from pricing_engine import BuyXGetYFree, CartItem, PercentageOff, Promotion, price_cart
-
-quote = price_cart(
-    [
-        CartItem("shirt-1", "eligible", 2_000),
-        CartItem("shirt-2", "eligible", 2_000),
-        CartItem("cap", "eligible", 1_000),
-    ],
-    [
-        Promotion("shirt-1-sale", PercentageOff(4_000), sku="shirt-1"),
-        Promotion("shirt-2-sale", PercentageOff(4_000), sku="shirt-2"),
-        Promotion("buy-two-free-one", BuyXGetYFree(2, 1, category="eligible")),
-    ],
-)
-print(quote.total_cents)
+```powershell
+python -m scripts.assessment_harness --url http://127.0.0.1:8000 --allow-persistent-test-data
 ```
 
-## Pricing and selection
+The HTTP mode publishes a 500-rule benchmark version and creates quotes. Use it only against a disposable database; the explicit flag prevents accidental mutation of a working database.
 
-Money uses integer cents; percentage values use basis points (`4_000` means 40%). Fixed and percentage discounts target one SKU or category. BXGY selects a group of `buy_quantity + free_quantity` matching units; the cheapest `free_quantity` units in that group are free. Every cart unit can participate in at most one promotion, including as a BXGY purchase unit.
+The local in-process run measured 101.2 requests/second with a 476.49 ms p95. Recent container runs used WAL `synchronous=NORMAL` and 12 CPU-affinity-sized Gunicorn workers. Results varied: with 32 load-generator clients, throughput ranged from 147.4–196.6 requests/second and p95 from 36.37–91.02 ms; with 12 and 24 clients, results were 198.6 RPS / 56.09 ms and 198.1 RPS / 49.92 ms, respectively. There were no failed requests, but **the 200 RPS / p95-under-50-ms target is not consistently met.**
 
-`price_cart` creates valid promotion applications and uses memoized dynamic programming over the remaining cart-unit bitmask to find the maximum total saving. Equal-price solutions are resolved deterministically by promotion priority, ID, and unit positions. The quote includes per-line allocations and selected promotion uses. `price_cart_greedy` is retained as a comparison tool, not as the default algorithm.
+## API
 
-Exact promotion selection is combinatorial. The implementation bounds the input to 128 units, 50,000 candidates, 100,000 generated BXGY groups, and 100,000 search states. Exceeding a bound raises `PricingComplexityError`; it does not return a potentially incorrect greedy quote. Percentage discounts are rounded down to whole cents per unit.
+| Method | Route | Purpose |
+|---|---|---|
+| `GET` | `/health` | Check API and database availability |
+| `GET` | `/api/v1/rules/current` | Read the currently published rule set |
+| `GET` | `/api/v1/rules/<version_id>` | Read an immutable historical rule set |
+| `POST` | `/api/v1/rules/publish` | Validate and atomically publish a new rule set |
+| `POST` | `/api/v1/quotes` | Price a cart and save the quote |
+| `GET` | `/api/v1/quotes/<quote_id>` | Read a saved quote |
+| `POST` | `/api/v1/quotes/<quote_id>/replay` | Recalculate with the quote's original rules and saved customer context |
+| `POST` | `/api/v1/redemptions` | Redeem a quote using an idempotency key |
+| `POST` | `/api/v1/quotes/<quote_id>/returns` | Return specific units from a redeemed quote |
 
-## Scope and next work
+Example rule publication (PowerShell):
 
-Included: item fixed/percentage discounts, SKU/category selectors, cheapest-free BXGY, exact versus greedy comparison, deterministic decisions, and a pricing trace.
+```powershell
+@'
+{"promotions":[{"id":"shirt-sale","type":"percentage_off","basis_points":2500,"sku":"shirt"}]}
+'@ | curl.exe -X POST http://127.0.0.1:8080/api/v1/rules/publish `
+  -H "Content-Type: application/json" --data-binary "@-"
+```
 
-Not implemented: bundle-price and order-level rules, customer/visit limits, stacking/exclusivity configuration, persistence/versioned replay, HTTP API, service-level concurrency, deployment, or a full 30-line/500-rule latency certification. These need focused designs and tests before the assessment can be considered complete.
+Example quote:
 
-See [DESIGN.md](./DESIGN.md) for the current algorithm-phase design draft. The candidate must review and personalize that reasoning before using it as the final assessment design document.
+```powershell
+@'
+{"customer_id":"customer-1","cart":[{"sku":"shirt","category":"clothing","unit_price_cents":2000,"quantity":2}]}
+'@ | curl.exe -X POST http://127.0.0.1:8080/api/v1/quotes `
+  -H "Content-Type: application/json" --data-binary "@-"
+```
+
+All amounts are integer cents. Percentage values are basis points (`2500` is 25%). Invalid JSON/rules/cart data return structured 4xx errors; an exact-search complexity limit returns 422 rather than a greedy or partial result.
+
+## Promotion rules and decisions
+
+Rule JSON is published as a complete set. Supported `type` values:
+
+- `percentage_off`: `basis_points` and exactly one of `sku` or `category`.
+- `fixed_amount_off`: `amount_cents` and exactly one of `sku` or `category`.
+- `buy_x_get_y_free`: `buy_quantity`, `free_quantity`, and exactly one of `sku` or `category`; the cheapest free units are discounted.
+- `bundle_price`: `quantity` (at least two), `bundle_price_cents`, and exactly one of `sku` or `category`. Each matching group is priced at the bundle amount.
+- `order_threshold`: `minimum_subtotal_cents`, `discount_type` (`percentage_off` or `fixed_amount_off`), and the corresponding discount value.
+
+Rules may also specify an integer `priority`, an `exclusive_group`, an exact `nth_visit`, or `once_per_customer_30_days: true`.
+
+The optimizer chooses the maximum valid saving. Priority and promotion ID break equal-saving ties; priority does not override a larger saving. An exclusivity group allows multiple uses of the same promotion but prevents a different promotion in that group from applying anywhere else in the order. The order-threshold rule uses the original cart subtotal for its threshold, applies after item/bundle discounts, and at most one order-level rule is applied per order. An order-level rule in an exclusivity group is compared against item-rule alternatives from that same group.
+
+Bundle savings are allocated proportionally to unit prices in integer cents. Order-level savings are allocated proportionally to each unit's post-item-discount price. Largest remainders receive leftover cents, with SKU and then quote position used for deterministic ties. The quote stores final per-unit totals; partial returns must identify unit indexes and refund those saved amounts rather than reprice against current rules.
+
+Visit counts use successful quote redemptions in the current UTC calendar month. An `nth_visit` promotion applies only when the quoted purchase would be exactly that visit; redemption rechecks the count to reject stale quotes. The 30-day rule uses a rolling UTC window and is also rechecked transactionally at redemption.
+
+Each quote contains a promotion trace with applied/rejected status and a reason. Quotes are pinned to an immutable rule version and customer-eligibility snapshot, so replay is stable after later rule publications.
+
+## Storage and deployment
+
+SQLite uses WAL mode, `synchronous=NORMAL`, foreign keys, a busy timeout, and transactional redemption. `NORMAL` preserves transaction consistency but may lose the latest committed writes after sudden power or operating-system failure. `BEGIN IMMEDIATE` plus unique constraints protects competing redemption and return requests. This is a **single-host** design: all workers must use the same SQLite file on a local shared volume. SQLite is not a distributed database, and separate per-replica files do not coordinate state.
+
+Docker Compose runs one API service with a Gunicorn worker per CPU available to the container and a persistent named database volume:
+
+```powershell
+docker compose up --build
+```
+
+The Compose setup does not require a separate database container. On Windows without Docker, run Waitress locally and use the same API and automated tests.
+
+## Design note
+
+See [DESIGN.md](./docs/DESIGN.md) for the architecture, algorithmic trade-offs, consistency rules, and measured limitations. The candidate should review and personalize that explanation before submission.
