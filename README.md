@@ -1,33 +1,47 @@
 # Aptos Promotion and Pricing Engine
 
-This is the first milestone of the assessment solution: a small, dependency-free pricing core that uses a greedy best-offer choice for independent item lines.
+This branch evolves the greedy baseline into an exact, bounded selector for SKU/category discounts and BXGY offers. It is still an algorithm milestone, not the complete assessment submission.
 
 ## Run
 
-Requires Python 3.11 or newer. From this directory:
+Requires Python 3.11 or newer. No third-party packages, Docker, or PostgreSQL are needed for this pure-Python milestone.
 
 ```powershell
 python -m unittest discover -s tests -v
 ```
 
-The engine can also be used from Python:
+Example:
 
 ```python
-from pricing_engine import CartItem, FixedAmountOff, Promotion, price_cart
+from pricing_engine import BuyXGetYFree, CartItem, PercentageOff, Promotion, price_cart
 
 quote = price_cart(
-    [CartItem("shirt-1", "shirts", unit_price_cents=2500, quantity=2)],
-    [Promotion("shirt-sale", FixedAmountOff(500), category="shirts")],
+    [
+        CartItem("shirt-1", "eligible", 2_000),
+        CartItem("shirt-2", "eligible", 2_000),
+        CartItem("cap", "eligible", 1_000),
+    ],
+    [
+        Promotion("shirt-1-sale", PercentageOff(4_000), sku="shirt-1"),
+        Promotion("shirt-2-sale", PercentageOff(4_000), sku="shirt-2"),
+        Promotion("buy-two-free-one", BuyXGetYFree(2, 1, category="eligible")),
+    ],
 )
 print(quote.total_cents)
 ```
 
-All monetary values are integer cents. Percentage values use basis points (`2500` means 25%). Each promotion targets exactly one SKU or category. For every cart line, the engine evaluates eligible promotions and chooses the one with the greatest total line savings; ties are broken by higher priority and then promotion ID. The quote includes the alternatives considered and the selected promotion for each line.
+## Pricing and selection
 
-## Scope of this milestone
+Money uses integer cents; percentage values use basis points (`4_000` means 40%). Fixed and percentage discounts target one SKU or category. BXGY selects a group of `buy_quantity + free_quantity` matching units; the cheapest `free_quantity` units in that group are free. Every cart unit can participate in at most one promotion, including as a BXGY purchase unit.
 
-Included: fixed-amount and percentage discounts, SKU/category targeting, greedy best-offer selection, deterministic tie-breaking, and a per-line pricing trace.
+`price_cart` creates valid promotion applications and uses memoized dynamic programming over the remaining cart-unit bitmask to find the maximum total saving. Equal-price solutions are resolved deterministically by promotion priority, ID, and unit positions. The quote includes per-line allocations and selected promotion uses. `price_cart_greedy` is retained as a comparison tool, not as the default algorithm.
 
-Not included yet: cross-line promotions (such as BXGY or bundles), order-level discounts, customer/visit limits, persistence, an HTTP API, load testing, and deployment files. Because this milestone has no cross-line interactions, its per-line choices do not compete for cart items. A later milestone will introduce interacting offers, show the limitation of a greedy choice, and improve the selection algorithm.
+Exact promotion selection is combinatorial. The implementation bounds the input to 128 units, 50,000 candidates, 100,000 generated BXGY groups, and 100,000 search states. Exceeding a bound raises `PricingComplexityError`; it does not return a potentially incorrect greedy quote. Percentage discounts are rounded down to whole cents per unit.
 
-This is an incremental development baseline, not the completed assessment submission. The final design document and remaining assessment requirements still need to be completed and reviewed by the candidate.
+## Scope and next work
+
+Included: item fixed/percentage discounts, SKU/category selectors, cheapest-free BXGY, exact versus greedy comparison, deterministic decisions, and a pricing trace.
+
+Not implemented: bundle-price and order-level rules, customer/visit limits, stacking/exclusivity configuration, persistence/versioned replay, HTTP API, service-level concurrency, deployment, or a full 30-line/500-rule latency certification. These need focused designs and tests before the assessment can be considered complete.
+
+See [DESIGN.md](./DESIGN.md) for the current algorithm-phase design draft. The candidate must review and personalize that reasoning before using it as the final assessment design document.
